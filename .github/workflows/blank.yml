@@ -15,58 +15,37 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download Roblox Studio Launcher
+      - name: Install Roblox Studio Silently via Winget
         shell: pwsh
         run: |
-          $url = "https://setup.rbxcdn.com/RobloxStudioLauncherBeta.exe"
-          $output = "RobloxStudioLauncherBeta.exe"
-          Invoke-WebRequest -Uri $url -OutFile $output
-          Write-Host "Downloaded installer to $output"
-
-      - name: Install Roblox Studio Silently
-        shell: pwsh
-        run: |
-          # Define a custom installation directory to avoid UAC prompts
-          $installDir = "$env:RUNNER_TEMP\RobloxStudioInstall"
-          # Create the directory if it doesn't exist
-          if (-not (Test-Path $installDir)) {
-            New-Item -ItemType Directory -Path $installDir | Out-Null
-          }
-
-          # The --silent flag suppresses UI, --install-dir sets the target location
-          $process = Start-Process -FilePath ".\RobloxStudioLauncherBeta.exe" `
-            -ArgumentList "--silent", "--install-dir", "`"$installDir`"" `
-            -Wait -PassThru -NoNewWindow
-
-          if ($process.ExitCode -ne 0) {
-            Write-Error "Installer exited with code $($process.ExitCode)"
-            exit $process.ExitCode
-          }
-          Write-Host "Installation completed successfully."
+          # Winget handles the unattended installation correctly without hanging
+          winget install --id Roblox.RobloxStudio -e --silent --accept-package-agreements --accept-source-agreements
+          Write-Host "Installation completed."
 
       - name: Locate Installed Files
         shell: pwsh
         run: |
-          $searchPath = "$env:RUNNER_TEMP\RobloxStudioInstall"
-          # Roblox Studio typically installs into a versioned subfolder
-          $studioExe = Get-ChildItem -Path $searchPath -Filter "RobloxStudioBeta.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-
-          if ($null -eq $studioExe) {
-            # Fallback: also check the default per-user location
-            $defaultPath = "$env:LOCALAPPDATA\Roblox\Versions"
-            if (Test-Path $defaultPath) {
-              $studioExe = Get-ChildItem -Path $defaultPath -Filter "RobloxStudioBeta.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          # Search standard installation paths
+          $searchPaths = @(
+            "$env:LOCALAPPDATA\Roblox\Versions",
+            "$env:ProgramFiles\Roblox\Versions"
+          )
+          
+          $studioExe = $null
+          foreach ($path in $searchPaths) {
+            if (Test-Path $path) {
+              $studioExe = Get-ChildItem -Path $path -Filter "RobloxStudioBeta.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($studioExe) { break }
             }
           }
 
           if ($null -eq $studioExe) {
-            Write-Error "Could not locate RobloxStudioBeta.exe. Installation may have failed."
+            Write-Error "Could not locate RobloxStudioBeta.exe."
             exit 1
           }
 
           $installRoot = $studioExe.Directory.FullName
-          Write-Host "Found Roblox Studio installation at: $installRoot"
-          # Save the path for the next step using environment variable file
+          Write-Host "Found installation at: $installRoot"
           "STUDIO_INSTALL_ROOT=$installRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Create Zip Archive
@@ -74,10 +53,8 @@ jobs:
         run: |
           $sourceDir = $env:STUDIO_INSTALL_ROOT
           $zipName = "RobloxStudio-Windows.zip"
-          # Compress the entire contents of the installation folder
           Compress-Archive -Path "$sourceDir\*" -DestinationPath "$zipName" -Force
           Write-Host "Created archive: $zipName"
-          # Save the zip name for the release step
           "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Upload Zip to GitHub Release
