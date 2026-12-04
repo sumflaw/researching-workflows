@@ -57,11 +57,28 @@ jobs:
           Write-Host "Created archive: $zipName"
           "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+            # ... previous steps (Zip archive) ...
+
+      - name: Generate Release Tag
+        id: tag_generator
+        shell: bash
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            # If triggered by a tag push, use the actual tag name
+            echo "RELEASE_TAG=${{ github.ref_name }}" >> $GITHUB_ENV
+          else
+            # If triggered manually, generate a unique tag based on the run number
+            echo "RELEASE_TAG=v1.0-build-${{ github.run_number }}" >> $GITHUB_ENV
+          fi
+
       - name: Upload Zip to GitHub Release
         uses: softprops/action-gh-release@v2
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         with:
+          # Pass the generated tag here
+          tag_name: ${{ env.RELEASE_TAG }}
           files: ${{ env.ZIP_NAME }}
           generate_release_notes: true
+          overwrite_files: true # You had this in your log, keeping it here
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
