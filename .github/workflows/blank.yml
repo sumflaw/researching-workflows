@@ -1,73 +1,90 @@
-name: Translate Qt .ts files
+name: Build and Release Roblox Studio
 
 on:
   workflow_dispatch:
-    inputs:
-      target_language:
-        description: 'Only this language (e.g. fr, de, pt_BR). Empty = every language found in the .ts files'
-        required: false
-        default: ''
-      model_name:
-        description: 'Hugging Face model for translation'
-        required: false
-        default: 'facebook/nllb-200-distilled-600M'
-      mark_finished:
-        description: 'Mark machine translations as finished (default: leave as unfinished for review)'
-        type: boolean
-        default: false
-  schedule:
-    - cron: '0 3 * * 1'
-
-permissions:
-  contents: read
-
-concurrency:
-  group: translate-ts
-  cancel-in-progress: false
+  push:
+    tags:
+      - 'v*.*.*'
 
 jobs:
-  translate:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      HF_HOME: /tmp/hf_cache
-      # inputs.* is empty on scheduled runs, so every value needs a fallback
-      MODEL_NAME: ${{ inputs.model_name || 'facebook/nllb-200-distilled-600M' }}
-      TARGET_LANG: ${{ inputs.target_language || '' }}
-      MARK_FINISHED: ${{ inputs.mark_finished == true && 'true' || 'false' }}
+  build-and-release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Cache Hugging Face model
-        uses: actions/cache@v4
-        with:
-          path: /tmp/hf_cache
-          key: hf-${{ env.MODEL_NAME }}
-
-      - name: Install dependencies (CPU-only torch)
+      - name: Download Roblox Studio Launcher
+        shell: pwsh
         run: |
-          pip install --upgrade pip
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install transformers sentencepiece lxml
+          $url = "https://setup.rbxcdn.com/RobloxStudioLauncherBeta.exe"
+          $output = "RobloxStudioLauncherBeta.exe"
+          Invoke-WebRequest -Uri $url -OutFile $output
+          Write-Host "Downloaded installer to $output"
 
-      - name: Translate
-        id: translate
-        run: python .github/scripts/translate_ts.py
-
-      - name: Collect changed .ts files
-        if: steps.translate.outputs.changed == 'true'
+      - name: Install Roblox Studio Silently
+        shell: pwsh
         run: |
-          mkdir -p /tmp/translated
-          git diff --name-only -z -- '*.ts' | xargs -0 -I{} cp --parents {} /tmp/translated/
-          find /tmp/translated -type f
+          # Define a custom installation directory to avoid UAC prompts
+          $installDir = "$env:RUNNER_TEMP\RobloxStudioInstall"
+          # Create the directory if it doesn't exist
+          if (-not (Test-Path $installDir)) {
+            New-Item -ItemType Directory -Path $installDir | Out-Null
+          }
 
-      - name: Upload translated files
-        if: steps.translate.outputs.changed == 'true'
-        uses: actions/upload-artifact@v4
+          # The --silent flag suppresses UI, --install-dir sets the target location
+          $process = Start-Process -FilePath ".\RobloxStudioLauncherBeta.exe" `
+            -ArgumentList "--silent", "--install-dir", "`"$installDir`"" `
+            -Wait -PassThru -NoNewWindow
+
+          if ($process.ExitCode -ne 0) {
+            Write-Error "Installer exited with code $($process.ExitCode)"
+            exit $process.ExitCode
+          }
+          Write-Host "Installation completed successfully."
+
+      - name: Locate Installed Files
+        shell: pwsh
+        run: |
+          $searchPath = "$env:RUNNER_TEMP\RobloxStudioInstall"
+          # Roblox Studio typically installs into a versioned subfolder
+          $studioExe = Get-ChildItem -Path $searchPath -Filter "RobloxStudioBeta.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+
+          if ($null -eq $studioExe) {
+            # Fallback: also check the default per-user location
+            $defaultPath = "$env:LOCALAPPDATA\Roblox\Versions"
+            if (Test-Path $defaultPath) {
+              $studioExe = Get-ChildItem -Path $defaultPath -Filter "RobloxStudioBeta.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            }
+          }
+
+          if ($null -eq $studioExe) {
+            Write-Error "Could not locate RobloxStudioBeta.exe. Installation may have failed."
+            exit 1
+          }
+
+          $installRoot = $studioExe.Directory.FullName
+          Write-Host "Found Roblox Studio installation at: $installRoot"
+          # Save the path for the next step using environment variable file
+          "STUDIO_INSTALL_ROOT=$installRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Create Zip Archive
+        shell: pwsh
+        run: |
+          $sourceDir = $env:STUDIO_INSTALL_ROOT
+          $zipName = "RobloxStudio-Windows.zip"
+          # Compress the entire contents of the installation folder
+          Compress-Archive -Path "$sourceDir\*" -DestinationPath "$zipName" -Force
+          Write-Host "Created archive: $zipName"
+          # Save the zip name for the release step
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload Zip to GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         with:
-          name: translated-ts-files
-          path: /tmp/translated
+          files: ${{ env.ZIP_NAME }}
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
